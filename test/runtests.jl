@@ -375,6 +375,12 @@ _expected_cv(samples, x) = UInt32[get(s, x, UInt32(0)) for s in samples]
 
           leaves1 = _reshard_leaves([rootdir], 1, 2, work, 1, 1, _done, _mark)
           @test length(leaves1) == 4  # keep_shift=2, extra_bits=1 -> exactly 2 levels
+          # split intermediates are dropped, the base shard and the leaves stay
+          rdir = joinpath(work, "reshard", basename(rootdir))
+          @test !isfile(joinpath(rdir, "shard0_0.bin")) && !isfile(joinpath(rdir, "shard0_1.bin"))
+          @test isfile(joinpath(rootdir, "shard0.bin"))
+          # a plain resume with every marker present must not mistake a deleted parent for a leaf
+          @test _reshard_leaves([rootdir], 1, 2, work, 1, 1, _done, _mark) == leaves1
 
           # Simulate a crash recovered after the top split wrote its children but before it
           # was marked: redo must only re-split this prefix, not disturb already-marked
@@ -990,6 +996,26 @@ _expected_cv(samples, x) = UInt32[get(s, x, UInt32(0)) for s in samples]
       b = _DeltaBuilder(64); sizehint!(b.deltas, 100_000); p0 = pointer(b.deltas)
       foreach(i -> push!(b, UInt64(3i)), 1:100_000)
       @test pointer(b.deltas) == p0
+    end
+
+    @testset "_budgeted_foreach: budget respected, every item once" begin
+      costs = Dict(i => c for (i, c) in enumerate([50, 5, 5, 30, 30, 120, 10, 10, 10, 40, 1, 1]))
+      for budget in (0, 60, 100)
+        lk = ReentrantLock(); live = Ref(0); peak = Ref(0); alone_ok = Ref(true); seen = Int[]
+        _budgeted_foreach(collect(keys(costs)), i -> costs[i], budget; ntasks = 4) do i
+          c = budget > 0 ? min(costs[i], budget) : 0
+          lock(lk) do
+            live[] += c; peak[] = max(peak[], live[]); push!(seen, i)
+            costs[i] > budget > 0 && live[] != c && (alone_ok[] = false)
+          end
+          sleep(0.02)
+          lock(lk) do; live[] -= c; end
+        end
+        @test sort(seen) == sort(collect(keys(costs)))
+        budget > 0 && @test peak[] <= budget
+        @test alone_ok[]
+      end
+      @test_throws Exception _budgeted_foreach(i -> error("boom"), [1, 2], i -> 1, 10)
     end
 
     @testset "end-to-end build unchanged, big counts survive" begin

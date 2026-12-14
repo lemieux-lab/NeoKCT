@@ -390,14 +390,21 @@ end
 # prefix at a time (`_reshard_leaves`'s outer loop and this function's own recursion into
 # children are both strictly sequential), which is the property that actually matters for
 # memory safety.
+#
+# A parent under `work/reshard` is deleted as soon as its split is marked done (or found done
+# on resume): nothing downstream reads it, and keeping every level cost D6 10.3 TiB of its
+# 20.1 TiB reshard tree. Base `shard{p}.bin` files in the roots are never touched. That's why
+# the marker is checked BEFORE the size test: a deleted parent has filesize 0 and would
+# otherwise be mistaken for a leaf. Each split first waits for its own size plus `margin` free
+# on out_dir, since children add up to about the parent.
 function _resolve_leaf(root_dirs::Vector{String}, paths::Vector{String}, prefix::String,
                        remaining_bits::Int, work::String, leaf_bytes::Int, extra_bits::Int,
-                       _done, _mark)::Vector{Vector{String}}
-    total = sum(filesize, paths)
-    (total <= leaf_bytes || remaining_bits < extra_bits) && return [paths]
-
+                       _done, _mark; margin::Int = 0)::Vector{Vector{String}}
     marker = "reshard_$(prefix)"
     if !_done(marker)
+        total = sum(filesize, paths)
+        (total <= leaf_bytes || remaining_bits < extra_bits) && return [paths]
+        _await_disk(work, total + margin, "reshard $(prefix)")
         _log("  reshard: splitting $(prefix) ($(Base.format_bytes(total)) combined) into ",
              "$(1 << extra_bits) children across $(length(root_dirs)) roots")
         t0 = time()
@@ -408,7 +415,13 @@ function _resolve_leaf(root_dirs::Vector{String}, paths::Vector{String}, prefix:
                  end for (d, src) in zip(root_dirs, paths)]
         foreach(fetch, tasks)
         _mark(marker)
-        _log("    $(prefix) split in ", round(time() - t0; digits = 1), "s")
+        _log("    $(prefix) split in ", round(time() - t0; digits = 1), "s, RSS ",
+             round(_rss_gb(); digits = 1), " GB, ", Base.format_bytes(_free_bytes(work)),
+             " free on out_dir")
+    end
+    reshard_root = joinpath(work, "reshard")
+    for p in paths
+        startswith(p, reshard_root) && rm(p; force = true)
     end
 
     out = Vector{Vector{String}}()
@@ -416,7 +429,7 @@ function _resolve_leaf(root_dirs::Vector{String}, paths::Vector{String}, prefix:
         cprefix = "$(prefix)_$(c)"
         cpaths = [joinpath(work, "reshard", basename(d), "$(cprefix).bin") for d in root_dirs]
         append!(out, _resolve_leaf(root_dirs, cpaths, cprefix, remaining_bits - extra_bits,
-                                   work, leaf_bytes, extra_bits, _done, _mark))
+                                   work, leaf_bytes, extra_bits, _done, _mark; margin = margin))
     end
     return out
 end
@@ -426,7 +439,8 @@ end
 # global k-mer ordering `_assemble_v4` depends on, since a parent's k-mers are already
 # sorted and a split only ever refines, never reorders, that ordering.
 function _reshard_leaves(root_dirs::Vector{String}, P::Int, keep_shift::Int, work::String,
-                         leaf_bytes::Int, extra_bits::Int, _done, _mark)::Vector{Vector{String}}
+                         leaf_bytes::Int, extra_bits::Int, _done, _mark;
+                         margin::Int = 0)::Vector{Vector{String}}
     _log("reshard: checking $P base shards (leaf target $(Base.format_bytes(leaf_bytes)), " *
          "$(1 << extra_bits)-way fanout)")
     leaves = Vector{Vector{String}}()
@@ -434,9 +448,10 @@ function _reshard_leaves(root_dirs::Vector{String}, P::Int, keep_shift::Int, wor
         prefix = "shard$(p)"
         paths = [joinpath(d, "$(prefix).bin") for d in root_dirs]
         append!(leaves, _resolve_leaf(root_dirs, paths, prefix, keep_shift, work,
-                                      leaf_bytes, extra_bits, _done, _mark))
-        (p + 1) % 32 == 0 && _log("  reshard: $(p + 1)/$P base shards checked, " *
-                                  "$(length(leaves)) leaves so far")
+                                      leaf_bytes, extra_bits, _done, _mark; margin = margin))
+        (p + 1) % 8 == 0 && _log("  reshard: $(p + 1)/$P base shards checked, " *
+                                 "$(length(leaves)) leaves so far, RSS $(round(_rss_gb(); digits = 1)) GB, " *
+                                 "$(Base.format_bytes(_free_bytes(work))) free on out_dir")
     end
     _log("reshard: done, $(length(leaves)) leaves from $P base shards")
     return leaves
@@ -855,6 +870,41 @@ function _patch_sample_counts(kct::KCT{K, Ab, CountsLayer, Nothing, C, D}, sampl
     return out_path
 end
 
+## Memory-budgeted shard loop ##
+
+#= D6's first GTEx attempt (job 8170707) was OOM-killed 46 h in, during its first 10-way merge:
+`Threads.@threads` gave each of 24 threads a contiguous block of ~11 shards, and amino-acid
+frequency is so skewed that shards 80-84 and 113-123 carry 30-50 GiB of input each against a
+7.6 GiB mean, so several of them were in memory at once. This admits shards one at a time,
+largest first, only while the summed estimated cost fits `budget` bytes. A shard bigger than
+the whole budget still runs, alone. `cost(item)` is the estimate, `f(item)` the work. With
+`budget <= 0` it degrades to plain parallelism over `ntasks` workers. =#
+function _budgeted_foreach(f, items::AbstractVector, cost, budget::Integer;
+                           ntasks::Int = Threads.nthreads())
+    costs = Int[cost(it) for it in items]
+    order = sortperm(costs; rev = true)
+    lk = ReentrantLock(); cond = Threads.Condition(lk)
+    used = Ref(0); running = Ref(0)
+    @sync for i in order
+        c = budget > 0 ? min(costs[i], budget) : 0
+        lock(lk) do
+            while running[] >= ntasks || (running[] > 0 && used[] + c > budget && budget > 0)
+                wait(cond)
+            end
+            used[] += c; running[] += 1
+        end
+        Threads.@spawn try
+            f(items[i])
+        finally
+            lock(lk) do
+                used[] -= c; running[] -= 1
+                notify(cond)
+            end
+        end
+    end
+    return nothing
+end
+
 ## Free-space guard ##
 
 #= The August GTEx DNA run wedged in an uninterruptible NFS write() when the export filled,
@@ -956,6 +1006,9 @@ waves instead of growing with the cohort.
 - `resume`: skips any wave or partial that already has a `DONE` marker
 - `count_attempts`: retries per sample when `counter` throws (transient samtools/FIFO/NFS
   failures), with a linear backoff, before aborting and naming the sample
+- `merge_mem_gb`, `merge_mem_factor`: merges run shards concurrently only while the sum of
+  `merge_mem_factor x (input file bytes)` stays under `merge_mem_gb`, largest shards first.
+  `merge_mem_gb = 0` (default) keeps plain one-shard-per-thread parallelism
 - `min_free_gb`: headroom kept on `out_dir`'s filesystem. Each wave, merge and the assembly
   wait (logging every 15 min) until free space covers their estimated output plus this
 - `max_pool_gb`: accepted for CLI compatibility, no longer used (the build logs a size
@@ -968,6 +1021,7 @@ function build_kct_streaming(sample_paths::Vector{String};
         merge_fanin::Int = 5, max_pool_gb::Real = 400, idx_prefix::Int = -1,
         reshard_leaf_bytes::Int = 4_000_000_000, reshard_extra_bits::Int = 4,
         count_attempts::Int = 4, min_free_gb::Real = 50,
+        merge_mem_gb::Real = 0, merge_mem_factor::Real = 4.0,
         tmp_dir::String = _STREAM_TMP_DEFAULT, out_dir::String,
         out_path::String = joinpath(out_dir, "neokct_v4.kct"),
         counter = (p -> jello_superthreaded_hash(p, K, chunks; translate = translate, double_strand = double_strand,
@@ -989,6 +1043,7 @@ function build_kct_streaming(sample_paths::Vector{String};
 
     work = joinpath(out_dir, "streaming_work"); mkpath(work)
     margin = round(Int, min_free_gb * 1e9)
+    merge_budget = round(Int, merge_mem_gb * 1e9)
     rec_root = joinpath(tmp_dir, "neokct_stream_rec_$(getpid())"); mkpath(rec_root)
 
     # DONE markers live in a flat dir, not inside each partial's folder: merges now run
@@ -1048,10 +1103,11 @@ function build_kct_streaming(sample_paths::Vector{String};
             _log("  merge $out <- [$(join(ins, ", "))]  ($(covered[out]) samples), $(Threads.nthreads()) threads")
             in_dirs = String[joinpath(work, i) for i in ins]
             ndone = Threads.Atomic{Int}(0)
-            Threads.@threads for p in 0:(P - 1)
+            in_bytes(p) = sum(d -> filesize(joinpath(d, "shard$(p).bin")), in_dirs)
+            _budgeted_foreach(collect(0:(P - 1)), p -> round(Int, merge_mem_factor * in_bytes(p)), merge_budget) do p
                 _write_partial_shard(joinpath(od, "shard$(p).bin"), _merge_one_shard(in_dirs, p))
                 n = Threads.atomic_add!(ndone, 1) + 1
-                (n % 32 == 0 || n == P) && _log("    $out: $n/$P shards")
+                (n % 32 == 0 || n == P) && _log("    $out: $n/$P shards, RSS $(round(_rss_gb(); digits = 1)) GB")
             end
             _mark(out)
             _log("  $out: $(Base.format_bytes(_dir_bytes(od))) on disk, $(Base.format_bytes(_free_bytes(work))) free on out_dir")
@@ -1128,7 +1184,7 @@ function build_kct_streaming(sample_paths::Vector{String};
             write(ebfile, string(reshard_extra_bits))
         end
         leaves = _reshard_leaves(root_dirs, P, keep_shift, work, reshard_leaf_bytes,
-                                 reshard_extra_bits, _done, _mark)
+                                 reshard_extra_bits, _done, _mark; margin = margin)
 
         # assemble
         nk_sum = 0; np_sum = 0
