@@ -594,6 +594,41 @@ _expected_cv(samples, x) = UInt32[get(s, x, UInt32(0)) for s in samples]
         @test kct2.counts[findfirst(kct2.kmer, x)] == cv(x)
       end
     end
+
+    #= Regression for the 2026-09-27 bug: load_kct used to default the index prefix to the AA
+       value (5), which for a K=31 DNA table means 1 << 52 buckets and an instant OOM. K=12
+       above can't catch it, since max(0, K - 12) is 0 there. This one goes through the default
+       prefix on both build and load, tiny data, runs in well under a second. =#
+    @testset "DNA K=31 write_kct -> load_kct round trip (default idx prefix)" begin
+      A = UInt64(0x0000000000000010); B = UInt64(0x1000000000000001)
+      C = UInt64(0x2000000000000005); Dk = UInt64(0x3000000000000002)
+      S = [
+        Dict{UInt64, UInt32}(A => 3, B => 5, C => 1),
+        Dict{UInt64, UInt32}(A => 3, Dk => 2),
+        Dict{UInt64, UInt32}(B => 7, Dk => 6, C => 8),
+      ]
+      allk = sort([A, B, C, Dk])
+      cv(x) = UInt32[get(s, x, UInt32(0)) for s in S]
+      cm = Dict("s$i" => S[i] for i in eachindex(S))
+
+      kct = mktempdir() do tmp; mktempdir() do out
+        p = build_kct_streaming(["s$i" for i in eachindex(S)]; K = 31, translate = false,
+                                wave_size = 2, shard_bits = 2, merge_fanin = 2,
+                                tmp_dir = tmp, out_dir = out, counter = (x -> deepcopy(cm[x])))
+        load_kct(p)
+      end; end
+      @test kct isa KCT{31, DNAAlphabet{2}}
+
+      kct2 = mktempdir() do d
+        p = joinpath(d, "rt31.kct"); write_kct(kct, p); load_kct(p)
+      end
+      @test kct2 isa KCT{31, DNAAlphabet{2}}
+      @test idx_prefix_size(kct2.kmer) == 19
+      @test collect(kct2.kmer.seqs) == allk
+      for x in allk
+        @test kct2.counts[findfirst(kct2.kmer, x)] == cv(x)
+      end
+    end
   end
 
   @testset "12. Peptide queries" begin
