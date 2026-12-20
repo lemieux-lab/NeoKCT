@@ -755,7 +755,11 @@ function _patch_sample_counts(kct::KCT{K, Ab, CountsLayer, Nothing, C, D}, sampl
     blobtmp = string(out_path, ".blob.tmp")
     rm(blobtmp; force = true)
 
-    all_kmers = UInt64[]
+    #= Encode k-mers as they stream out (4 bytes each) instead of collecting a Vector{UInt64}
+    (8 bytes each, ~1 TB for the 124 B k-mer D6 table, over the 1500G memory cap). The hint is
+    an upper bound on the output size, and untouched pages cost address space only. =#
+    kbuild = _DeltaBuilder(DEFAULT_CHECKPOINT_INTERVAL)
+    sizehint!(kbuild.deltas, n_existing + nc)
     block_ptr = UInt64[]
     npairs = 0
     blob_len = 0
@@ -779,7 +783,7 @@ function _patch_sample_counts(kct::KCT{K, Ab, CountsLayer, Nothing, C, D}, sampl
             end
         end
         function emit_row!(kmer::UInt64, s::Vector{UInt32}, c::Vector{UInt32})
-            push!(all_kmers, kmer)
+            push!(kbuild, kmer)
             npairs += length(s)
             append!(pend_s, s); append!(pend_c, c)
             push!(pend_off, length(pend_s) + 1)
@@ -826,7 +830,7 @@ function _patch_sample_counts(kct::KCT{K, Ab, CountsLayer, Nothing, C, D}, sampl
             it = iterate(kseqs, st)
 
             if i % 5_000_000 == 0
-                _log("  patch: $i/$n_existing existing k-mers walked, $(length(all_kmers)) " *
+                _log("  patch: $i/$n_existing existing k-mers walked, $(length(kbuild)) " *
                      "emitted, $(Base.format_bytes(blob_len)) blob, RSS $(round(_rss_gb(); digits=1)) GB")
             end
         end
@@ -841,9 +845,10 @@ function _patch_sample_counts(kct::KCT{K, Ab, CountsLayer, Nothing, C, D}, sampl
         isempty(blobbuf) || write(bio, blobbuf)
     end
 
-    n_kmers = length(all_kmers)
-    seqs = DeltaArray{C, D}(all_kmers, DEFAULT_CHECKPOINT_INTERVAL)  # already globally sorted
-    all_kmers = UInt64[]
+    n_kmers = length(kbuild)
+    C == UInt64 && D == UInt32 || error("patch_sample_counts needs UInt64/UInt32 delta layout")
+    seqs = _finish(kbuild)  # already globally sorted
+    kbuild = nothing
     kl = KmerLayer{K, Ab, C, D}(seqs, _empty_kmer_idx(K, Ab(), C; prefix_size = idx_prefix))
     cl_new = CountsLayer(B, block_ptr, UInt8[], n_kmers, n_samples)
     kct_new = KCT(kl, cl_new)
@@ -987,6 +992,16 @@ waves instead of growing with the cohort.
 - `pad`, `min_res`: cut-and-pad translated windows (needs `translate=true`), see
   `jello_superthreaded_hash`. Makes prefix queries exact read-occurrence counts and allows
   K up to 36 nt. The default `counter` picks these up
+- `cut_n`: Jellyfish's N convention for the plain (non-pad) counter. A read with a non-ACGT
+  base is kept and only the windows touching it are lost, instead of the whole read being
+  dropped. Needed for counts that match Jellyfish exactly (the drop is what put the B4
+  accuracy at 98.1%). `pad` mode always works this way. The default `counter` picks it up
+- `keep_work`: keep `out_dir/streaming_work` (merged roots, markers) after assembly instead of
+  deleting it. Lets a few missing samples be added later by resubmitting with the longer
+  sample list: waves and merge nodes with a DONE marker are skipped, only the new wave and
+  the final reshard and assembly rerun. Before such a resume delete `streaming_work/reshard`
+  and the `reshard_*` markers (the old splits know nothing about the new root). Costs the
+  roots' disk space, about the size of the unpacked partial pool
 - `wave_size`: samples counted and folded per wave
 - `shard_bits`: gives `2^shard_bits` prefix shards. `merge_fanin` partials are combined per
   hierarchical merge step
@@ -1016,7 +1031,7 @@ waves instead of growing with the cohort.
 """
 function build_kct_streaming(sample_paths::Vector{String};
         K::Int = 30, chunks::Int = 500_000, translate::Bool = false, double_strand::Bool = false,
-        pad::Bool = false, min_res::Int = 8,
+        pad::Bool = false, min_res::Int = 8, cut_n::Bool = false, keep_work::Bool = false,
         wave_size::Int = 100, shard_bits::Int = 8,
         merge_fanin::Int = 5, max_pool_gb::Real = 400, idx_prefix::Int = -1,
         reshard_leaf_bytes::Int = 4_000_000_000, reshard_extra_bits::Int = 4,
@@ -1025,7 +1040,7 @@ function build_kct_streaming(sample_paths::Vector{String};
         tmp_dir::String = _STREAM_TMP_DEFAULT, out_dir::String,
         out_path::String = joinpath(out_dir, "neokct_v4.kct"),
         counter = (p -> jello_superthreaded_hash(p, K, chunks; translate = translate, double_strand = double_strand,
-                                                 pad = pad, min_res = min_res)),
+                                                 pad = pad, min_res = min_res, cut_n = cut_n)),
         seeds::Vector{Tuple{String, Int}} = Tuple{String, Int}[],
         resume::Bool = true)
 
@@ -1194,7 +1209,7 @@ function build_kct_streaming(sample_paths::Vector{String};
         _await_disk(dirname(out_path), round(Int, 2.5 * np_sum + 4.1 * nk_sum) + margin, "assembly")
         _log("assembling -> $out_path  ($final_total samples, $(length(leaves)) leaves)")
         _assemble_v4(leaves, kk, Ab, idx_prefix, final_total, out_path; nk_hint = nk_sum)
-        rm(work; recursive = true, force = true)
+        keep_work || rm(work; recursive = true, force = true)
         return out_path
     finally
         rm(rec_root; recursive = true, force = true)

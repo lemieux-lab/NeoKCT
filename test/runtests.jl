@@ -1067,4 +1067,58 @@ _expected_cv(samples, x) = UInt32[get(s, x, UInt32(0)) for s in samples]
     end
   end
 
+
+  @testset "jello_superthreaded_hash never drops a merge (many tiny chunks, repeated)" begin
+    # Regression: the final wait loop used to exit while a spawned merge had not started yet,
+    # losing that subtree (D6 slot 265 kept 70 of ~850 peptide counts). Many chunks per
+    # thread plus repetition is what exposes it.
+    seed = UInt64(99)
+    nextr() = (seed = seed * 6364136223846793005 + 1442695040888963407; seed >> 33)
+    reads = [String([ "ACGT"[Int(nextr() % 4) + 1] for _ in 1:60]) for _ in 1:3000]
+    fq = tempname() * ".fastq"
+    open(fq, "w") do io
+      for (i, r) in enumerate(reads)
+        println(io, "@r$i\n", r, "\n+\n", "I" ^ length(r))
+      end
+    end
+    q = Channel{Dict{UInt64, UInt32}}(1)
+    count_kmers(reads, 36, q; translate = true, pad = true, double_strand = true)
+    want = take!(q)
+    for rep in 1:15
+      got = jello_superthreaded_hash(fq, 36, 7; translate = true, pad = true, double_strand = true, verbose = true)
+      @test sum(values(got)) == sum(values(want))
+      @test got == want
+    end
+    rm(fq; force = true)
+  end
+
+  @testset "cut_n keeps reads with an N and only loses the windows that touch it (Jellyfish convention)" begin
+    # Counting a read with cut_n must equal counting its N-free fragments the old way
+    # (jellyfish skips k-mers containing an N, it does not drop the read).
+    seed = UInt64(4242)
+    nextr() = (seed = seed * 6364136223846793005 + 1442695040888963407; seed >> 33)
+    reads = String[]
+    for _ in 1:300
+      len = 25 + Int(nextr() % 60)
+      push!(reads, String([nextr() % 25 == 0 ? 'N' : "ACGT"[Int(nextr() % 4) + 1] for _ in 1:len]))
+    end
+    fragments = String[]
+    for r in reads, f in split(r, 'N'; keepempty = false)
+      push!(fragments, String(f))
+    end
+    cnt(chunk, K; kw...) = begin
+      q = Channel{Dict{UInt64, UInt32}}(1)
+      count_kmers(chunk, K, q; kw...)
+      take!(q)
+    end
+    @test any(occursin('N', r) for r in reads)
+    for K in (12, 30), translate in (false, true), ds in (false, true)
+      (translate && K % 3 != 0) && continue
+      @test cnt(reads, K; translate = translate, double_strand = ds, cut_n = true) ==
+            cnt(fragments, K; translate = translate, double_strand = ds)
+    end
+    # the default is unchanged: the whole read goes
+    @test cnt(["ACGTACGTNACGTACGT"], 6) == Dict{UInt64, UInt32}()
+    @test !isempty(cnt(["ACGTACGTNACGTACGT"], 6; cut_n = true))
+  end
 end

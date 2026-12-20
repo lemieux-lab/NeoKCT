@@ -194,7 +194,7 @@ end
 # semaphore so the reader can't outrun the counters (see ARCHITECTURE.md). Blocks until done.
 function chunk_stream(file::String, K::Int, merge_queue::Channel{Dict{UInt64, UInt32}},
                       chunking::Int=1_000_000; translate::Bool=false, double_strand::Bool=false,
-                      pad::Bool=false, min_res::Int=8,
+                      pad::Bool=false, min_res::Int=8, cut_n::Bool=false,
                       max_inflight::Int=max(2, Threads.nthreads()), verbose::Bool=false)
     counting_tasks = Task[]
     gate = Base.Semaphore(max_inflight)
@@ -210,7 +210,7 @@ function chunk_stream(file::String, K::Int, merge_queue::Channel{Dict{UInt64, UI
         push!(counting_tasks, Threads.@spawn begin
             try
                 count_kmers(chunk, K, merge_queue; translate = translate, double_strand = double_strand,
-                            pad = pad, min_res = min_res)
+                            pad = pad, min_res = min_res, cut_n = cut_n)
             finally
                 Threads.atomic_sub!(inflight, 1)
                 Base.release(gate)
@@ -254,7 +254,7 @@ end
 # still enqueued.
 function count_kmers(chunk::Vector{String}, K::Int, merge_queue::Channel{Dict{UInt64, UInt32}};
                      translate::Bool=false, double_strand::Bool=false, pad::Bool=false,
-                     min_res::Int=8, verbose::Bool=false)
+                     min_res::Int=8, cut_n::Bool=false, verbose::Bool=false)
     hash = Dict{UInt64, UInt32}()
     if pad
         # cut-and-pad mode: never builds a nucleotide window code, so K is only bounded by the
@@ -286,7 +286,12 @@ function count_kmers(chunk::Vector{String}, K::Int, merge_queue::Channel{Dict{UI
         code = UInt64(0)
         valid = 0
         @inbounds for p in 1:ncodeunits(l)
-            code = ((code << 2) | _NT2BIT[codeunit(l, p) + 1]) & kmer_mask
+            b = _NT2BIT[codeunit(l, p) + 1]
+            if b == 0xff  # only reachable with cut_n: a non-ACGT base restarts the window
+                code = UInt64(0); valid = 0
+                continue
+            end
+            code = ((code << 2) | b) & kmer_mask
             valid += 1
             valid < K && continue
             if translate
@@ -301,7 +306,9 @@ function count_kmers(chunk::Vector{String}, K::Int, merge_queue::Channel{Dict{UI
 
     try
         @inbounds for l in chunk
-            (ncodeunits(l) < K || _has_nonacgt(l)) && continue
+            # cut_n = Jellyfish convention: the read is kept and only windows touching a
+            # non-ACGT base are lost. The default still drops the whole read.
+            (ncodeunits(l) < K || (!cut_n && _has_nonacgt(l))) && continue
             count_strand!(l)
             double_strand && count_strand!(_revcomp(l))
         end
@@ -344,7 +351,7 @@ peptide exactly (see `_count_padded!`). K can go up to 36 nt (12 residues) in th
 """
 function jello_superthreaded_hash(fastq::String, K::Int, chunking::Int=1_000_000, queue_size::Int=128;
                                   translate::Bool=false, double_strand::Bool=false,
-                                  pad::Bool=false, min_res::Int=8,
+                                  pad::Bool=false, min_res::Int=8, cut_n::Bool=false,
                                   max_inflight::Int=max(2, Threads.nthreads()),
                                   verbose::Bool=false)
     Hash_Type = Dict{UInt64, UInt32}
@@ -352,9 +359,11 @@ function jello_superthreaded_hash(fastq::String, K::Int, chunking::Int=1_000_000
     paired = Hash_Type[]
     signal = Channel{Nothing}(Inf)
     inflight = Threads.Atomic{Int64}(0)
+    n_taken = Threads.Atomic{Int64}(0); n_spawned = Threads.Atomic{Int64}(0); n_merged = Threads.Atomic{Int64}(0)
 
     pairer = @async try
         for child_hash in merge_queue
+            Threads.atomic_add!(n_taken, 1)
             push!(paired, child_hash)
             if length(paired) >= 2
                 left, right = pop!(paired), pop!(paired)
@@ -366,11 +375,23 @@ function jello_superthreaded_hash(fastq::String, K::Int, chunking::Int=1_000_000
                 # and was the real cause of the C8 ovarian tumor build's repeated OOMs
                 # (1TB still wasn't enough), not undersized memory requests. `inflight`
                 # already tracks live merge tasks for the progress display below.
+                # inflight is bumped here, before the spawn. Bumping it inside the task left a
+                # window (task spawned, not yet scheduled) where the wait loop below saw
+                # inflight == 0, an empty queue and one table in `paired`, and returned early,
+                # silently dropping that merge. That lost ~90% of one GTEx sample's k-mers.
+                Threads.atomic_add!(inflight, 1)
+                Threads.atomic_add!(n_spawned, 1)
                 @spawn begin
-                    Threads.atomic_add!(inflight, 1)
-                    put!(merge_queue, merge(+, left, right))
-                    Threads.atomic_sub!(inflight, 1)
-                    put!(signal, nothing)
+                    try
+                        merged = merge(+, left, right)
+                        put!(merge_queue, merged)
+                        Threads.atomic_add!(n_merged, 1)
+                    catch e
+                        @error "merge task crashed" exception=(e, catch_backtrace())
+                    finally
+                        Threads.atomic_sub!(inflight, 1)
+                        put!(signal, nothing)
+                    end
                 end
             end
         end
@@ -379,14 +400,30 @@ function jello_superthreaded_hash(fastq::String, K::Int, chunking::Int=1_000_000
     end
 
     chunk_stream(fastq, K, merge_queue, chunking; translate = translate, double_strand = double_strand,
-                 pad = pad, min_res = min_res, max_inflight = max_inflight, verbose = verbose)
+                 pad = pad, min_res = min_res, cut_n = cut_n, max_inflight = max_inflight, verbose = verbose)
 
+    chunk_stream_done = true
     progress = ProgressUnknown(desc = "Counting tasks done. Waiting on merger tasks to complete...")
+    last_state = (-1, -1, -1, -1, -1, -1); last_change = time()
     while inflight[] != 0 || merge_queue.n_avail_items != 0 || length(paired) != 1
-        take!(signal)
+        # nothing was ever counted (empty input, e.g. a missing CRAM): the loop would wait forever
+        if n_taken[] == 0 && inflight[] == 0 && merge_queue.n_avail_items == 0 && isempty(paired) && chunk_stream_done
+            push!(paired, Hash_Type())
+            break
+        end
+        isready(signal) ? take!(signal) : sleep(0.05)
+        # watchdog: an unchanged state for 2 minutes is a hang, say what the pairer is doing
+        st = (inflight[], merge_queue.n_avail_items, length(paired), n_taken[], n_spawned[], n_merged[])
+        if st != last_state
+            last_state = st; last_change = time()
+        elseif time() - last_change > 120
+            @warn "jello wait loop stalled" inflight=st[1] queued=st[2] paired=st[3] taken=st[4] spawned=st[5] merged=st[6] pairer_done=istaskdone(pairer) pairer_failed=istaskfailed(pairer) queue_open=isopen(merge_queue)
+            last_change = time()
+        end
         !verbose && next!(progress; showvalues=[
             ("active merging tasks", inflight[]),
             ("items in merge queue", merge_queue.n_avail_items),
+            ("tables waiting to pair", length(paired)),
         ])
     end
     close(merge_queue)
